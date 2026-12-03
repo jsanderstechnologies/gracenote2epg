@@ -32,6 +32,7 @@ class OptimizedDownloader:
         self.min_delay = min_delay
         self.current_delay = base_delay
         self.consecutive_failures = 0
+        self.consecutive_rate_limits = 0
         self.waf_blocks = 0
         self.total_requests = 0
 
@@ -122,29 +123,62 @@ class OptimizedDownloader:
         logging.warning("  WAF block detected, backing off %.1fs...", extra_delay)
         time.sleep(extra_delay)
 
+    def handle_rate_limit(self, retry_after: Optional[str] = None) -> float:
+        """Handle HTTP 429 rate limiting with escalating cooldown and slower pacing."""
+        self.waf_blocks += 1
+        self.consecutive_failures += 1
+        self.consecutive_rate_limits += 1
+
+        cooldown: Optional[float] = None
+        if retry_after is not None:
+            try:
+                parsed = float(str(retry_after).strip())
+                if parsed > 0:
+                    cooldown = min(parsed, 180.0)
+            except (ValueError, TypeError):
+                cooldown = None
+
+        if cooldown is None:
+            base = min(15.0 * (1.5 ** (self.consecutive_rate_limits - 1)), 90.0)
+            cooldown = base + random.uniform(0.0, 5.0)
+
+        # Slow down subsequent request pacing after hitting a 429 wall
+        self.current_delay = min(max(self.current_delay * 1.5, 2.0), 5.0)
+        logging.warning(
+            "  HTTP 429 rate-limited (streak %d), cooling down %.1fs before retrying...",
+            self.consecutive_rate_limits,
+            cooldown,
+        )
+        time.sleep(cooldown)
+        self.last_request_time = time.time()
+        return cooldown
+
     def download_with_retry_urllib(
         self,
         url: str,
         data: Optional[bytes] = None,
         max_retries: int = 3,
         timeout: Optional[int] = None,
+        max_rate_limit_retries: int = 6,
     ) -> Optional[bytes]:
-        """Download using urllib (for series details) with intelligent retry and WAF handling"""
+        """Download using urllib (for series details) with intelligent retry and WAF/429 handling"""
         self.total_requests += 1
 
         # Adaptive timeouts based on history
         if timeout is None:
             if self.consecutive_failures == 0:
-                timeout = 6  # Fast if everything is OK
+                timeout = 15  # Allow slow overviewDetails responses on attempt 1
             elif self.consecutive_failures == 1:
-                timeout = 10  # Medium after 1 failure
+                timeout = 18
             else:
-                timeout = 15  # Longer if repeated problems
+                timeout = 20
 
-        for attempt in range(max_retries):
+        attempt = 0
+        rate_limit_attempts = 0
+        while attempt < max_retries:
             self.adaptive_delay()
 
-            current_timeout = timeout + (attempt * 2)  # Increase timeout on each retry
+            current_timeout = timeout + (attempt * 3)  # Increase timeout on each retry
 
             # Build display URL with parameters
             if data:
@@ -172,6 +206,7 @@ class OptimizedDownloader:
                     try:
                         json.loads(json_content)
                         self.consecutive_failures = max(0, self.consecutive_failures - 1)
+                        self.consecutive_rate_limits = 0
                         logging.debug("  Success: %d bytes received", len(json_content))
                         return json_content
                     except json.JSONDecodeError:
@@ -188,7 +223,18 @@ class OptimizedDownloader:
             except urllib.error.HTTPError as e:
                 if e.code == 403:
                     self.handle_waf_block()
+                    attempt += 1
                     continue
+                if e.code == 429:
+                    rate_limit_attempts += 1
+                    retry_after = e.headers.get("Retry-After") if getattr(e, "headers", None) else None
+                    if rate_limit_attempts <= max_rate_limit_retries:
+                        self.handle_rate_limit(retry_after=retry_after)
+                        continue
+                    logging.warning(
+                        "  HTTP 429 persisted after %d cooldown retries", max_rate_limit_retries
+                    )
+                    break
                 logging.warning("  HTTP Error %d on attempt %d: %s", e.code, attempt + 1, e.reason)
                 if e.code in [404, 410]:
                     break  # Don't retry for permanent errors
@@ -202,8 +248,9 @@ class OptimizedDownloader:
                 logging.warning("  Unexpected error on attempt %d: %s", attempt + 1, str(e))
                 self.consecutive_failures += 1
 
+            attempt += 1
             # Wait before retry
-            if attempt < max_retries - 1:
+            if attempt < max_retries:
                 retry_delay = random.uniform(1, 3)
                 time.sleep(retry_delay)
 
@@ -218,23 +265,26 @@ class OptimizedDownloader:
         data: Optional[str] = None,
         max_retries: int = 3,
         timeout: Optional[int] = None,
+        max_rate_limit_retries: int = 6,
     ) -> Optional[bytes]:
-        """Download with intelligent retry, adaptive timeouts and WAF handling (for guide)"""
+        """Download with intelligent retry, adaptive timeouts and WAF/429 handling (for guide)"""
         self.total_requests += 1
 
         # Adaptive timeouts based on history
         if timeout is None:
             if self.consecutive_failures == 0:
-                timeout = 6  # Fast if everything is OK
+                timeout = 15
             elif self.consecutive_failures == 1:
-                timeout = 10  # Medium after 1 failure
+                timeout = 18
             else:
-                timeout = 15  # Longer if repeated problems
+                timeout = 20
 
-        for attempt in range(max_retries):
+        attempt = 0
+        rate_limit_attempts = 0
+        while attempt < max_retries:
             self.adaptive_delay()
 
-            current_timeout = timeout + (attempt * 2)  # Increase timeout on each retry
+            current_timeout = timeout + (attempt * 3)  # Increase timeout on each retry
 
             # Build display URL with parameters for POST
             if method.upper() == "POST" and data:
@@ -258,18 +308,32 @@ class OptimizedDownloader:
                 else:
                     response = self.session.get(url, timeout=current_timeout, allow_redirects=False)
 
-                # Check WAF blocking
+                # Check WAF / rate-limit blocking
                 if response.status_code == 403:
                     self.handle_waf_block()
+                    attempt += 1
                     continue
+
+                if response.status_code == 429:
+                    rate_limit_attempts += 1
+                    retry_after = response.headers.get("Retry-After") if getattr(response, "headers", None) else None
+                    if rate_limit_attempts <= max_rate_limit_retries:
+                        self.handle_rate_limit(retry_after=retry_after)
+                        continue
+                    logging.warning(
+                        "  HTTP 429 persisted after %d cooldown retries", max_rate_limit_retries
+                    )
+                    break
 
                 if self.is_waf_blocked(response.text):
                     self.handle_waf_block((5, 12))  # Longer delay for CAPTCHA
+                    attempt += 1
                     continue
 
                 # Check response status
                 if response.status_code == 200:
                     self.consecutive_failures = max(0, self.consecutive_failures - 1)
+                    self.consecutive_rate_limits = 0
                     logging.debug("  Success: %d bytes received", len(response.content))
                     return response.content
                 else:
@@ -293,8 +357,9 @@ class OptimizedDownloader:
                 logging.warning("  Request error on attempt %d: %s", attempt + 1, str(e))
                 self.consecutive_failures += 1
 
+            attempt += 1
             # Wait before retry
-            if attempt < max_retries - 1:
+            if attempt < max_retries:
                 retry_delay = random.uniform(1, 3)
                 time.sleep(retry_delay)
 

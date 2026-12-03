@@ -75,15 +75,15 @@ class PacedWorkerPool:
         # wall escalates the per-request delay (up to ~15s) so requests space out
         # like a backing-off client until one lands in a reopened window.
         self._governor = governor or RateController(
-            initial_rate=5.0,
-            max_rate=20.0,
-            min_rate=0.5,
-            increase_step=0.5,
-            success_threshold=5,
+            initial_rate=2.0,
+            max_rate=6.0,
+            min_rate=0.25,
+            increase_step=0.25,
+            success_threshold=10,
             decrease_factor=0.5,
             jitter=0.35,
-            failure_base=0.8,
-            max_delay=15.0,
+            failure_base=1.5,
+            max_delay=30.0,
         )
         # Adaptive concurrency: collapse the in-flight count on 429, ramp back on
         # success. Disabled -> all workers always active (fixed concurrency).

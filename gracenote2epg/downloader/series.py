@@ -204,7 +204,7 @@ class SeriesDownloader(DownloaderStatsMixin):
         logging.debug("  URL: %s?programSeriesID=%s", self.base_url, series_id)
 
         # Download using urllib method (works better for POST requests)
-        content = self.http_engine.download_with_retry_urllib(self.base_url, data=data, timeout=6)
+        content = self.http_engine.download_with_retry_urllib(self.base_url, data=data, timeout=15)
 
         if content:
             try:
