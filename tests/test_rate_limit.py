@@ -118,6 +118,24 @@ class SequentialRateLimitTests(unittest.TestCase):
         _, kwargs = http_engine.download_with_retry_urllib.call_args
         self.assertEqual(kwargs.get("timeout"), 15)
 
+    def test_lineup_manager_extracts_headend_for_cable_and_ota(self):
+        from gracenote2epg.config.lineup import LineupManager
+
+        mgr = LineupManager()
+        ota = mgr.get_lineup_config({"zipcode": "92101", "lineupid": "auto"}, "USA")
+        self.assertEqual(ota["headend_id"], "lineupId")
+        self.assertEqual(ota["device_type"], "-")
+
+        cable = mgr.get_lineup_config({"zipcode": "92101", "lineupid": "USA-CA04486-X"}, "USA")
+        self.assertEqual(cable["headend_id"], "CA04486")
+        self.assertEqual(cable["device_type"], "X")
+
+        can_basic = mgr.get_lineup_config(
+            {"zipcode": "J3B1M4", "lineupid": "CAN-0004268-DEFAULT"}, "CAN"
+        )
+        self.assertEqual(can_basic["headend_id"], "0004268")
+        self.assertEqual(can_basic["device_type"], "-")
+
 
 if __name__ == "__main__":
     unittest.main()

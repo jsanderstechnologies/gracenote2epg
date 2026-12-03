@@ -233,6 +233,22 @@ class LineupManager:
         else:
             return f"TV Lineup ({country_name})"
 
+    def extract_headend_id(self, normalized_lineup_id: str) -> str:
+        """
+        Extract headendId parameter for Gracenote's /api/grid endpoint.
+
+        OTA lineups use literal 'lineupId'; Cable/Satellite lineups (e.g.
+        'USA-CA04486-X' or 'CAN-0004980-X') require the headend code
+        ('CA04486' / '0004980') so Gracenote returns that provider's channels
+        instead of falling back to local OTA.
+        """
+        if not normalized_lineup_id or "OTA" in normalized_lineup_id.upper():
+            return "lineupId"
+        parts = normalized_lineup_id.split("-")
+        if len(parts) >= 3 and parts[1] and not parts[1].upper().startswith("OTA"):
+            return parts[1]
+        return "lineupId"
+
     def get_lineup_config(self, settings: Dict[str, Any], country: str) -> Dict[str, str]:
         """Get lineup configuration with automatic normalization and detection"""
         lineupid = settings.get("lineupid", "auto")
@@ -240,6 +256,9 @@ class LineupManager:
 
         # Normalize lineup ID
         normalized_lineup_id = self.normalize_lineup_id(lineupid, country, postal_code)
+
+        # Extract headend ID (OTA uses 'lineupId'; Cable/Satellite uses provider headend)
+        headend_id = self.extract_headend_id(normalized_lineup_id)
 
         # Auto-detect device type
         device_type = self.detect_device_type(normalized_lineup_id)
@@ -252,7 +271,7 @@ class LineupManager:
 
         return {
             "lineup_id": normalized_lineup_id,  # Full API format
-            "headend_id": "lineupId",  # Always literal 'lineupId' for API
+            "headend_id": headend_id,
             "device_type": device_type,  # Auto-detected device type
             "description": description,  # Auto-generated description
             "auto_detected": auto_detected,
@@ -272,6 +291,7 @@ class LineupManager:
         Returns:
             Complete API URL for testing
         """
+        headend = self.extract_headend_id(config["api_lineup_id"])
         return (
             f"https://tvlistings.gracenote.com/api/grid?"
             f"aid=orbebb&"
@@ -282,7 +302,7 @@ class LineupManager:
             f"isOverride=true&"
             f"userId=-&"
             f"lineupId={config['api_lineup_id']}&"
-            f"headendId=lineupId"
+            f"headendId={headend}"
         )
 
     def generate_validation_urls(self, postal_code: str, country: str) -> Dict[str, str]:
